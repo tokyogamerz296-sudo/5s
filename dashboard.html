@@ -1,0 +1,321 @@
+/**
+ * TempSaaS Dashboard Management Script
+ * Handles custom domain integration, visibility toggles, modal lifecycle, and UI state.
+ */
+
+document.addEventListener('DOMContentLoaded', () => {
+    // --- State & Dynamic Selectors ---
+    let domains = [];
+    
+    const domainsList = document.getElementById('domains-list');
+    const addModal = document.getElementById('add-modal');
+    const domainInput = document.getElementById('domain-input');
+    const publicToggle = document.getElementById('public-toggle');
+    const saveDomainBtn = document.getElementById('save-domain-btn');
+    const modalError = document.getElementById('modal-error');
+    const logoutBtn = document.getElementById('logout-btn');
+
+    // --- Core API Helpers ---
+    async function apiRequest(endpoint, options = {}) {
+        const defaultHeaders = {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json'
+        };
+
+        const config = {
+            ...options,
+            headers: {
+                ...defaultHeaders,
+                ...options.headers
+            }
+        };
+
+        try {
+            const response = await fetch(endpoint, config);
+            if (response.status === 401) {
+                // Redirect on unauthorized access
+                window.location.href = '/login';
+                return null;
+            }
+
+            const data = await response.json();
+            if (!response.ok) {
+                throw new Error(data.message || `HTTP error! status: ${response.status}`);
+            }
+            return data;
+        } catch (err) {
+            console.error(`[API Error] ${endpoint}:`, err);
+            throw err;
+        }
+    }
+
+    // --- Core Operations ---
+    async function fetchDomains() {
+        renderLoadingState();
+        try {
+            const data = await apiRequest('/api/domains');
+            domains = data?.domains || data || [];
+            renderDomainsTable(domains);
+        } catch (err) {
+            renderErrorState(err.message || 'Failed to load domains. Please try again.');
+        }
+    }
+
+    async function handleAddDomain() {
+        clearModalError();
+        const rawDomain = domainInput.value.trim().toLowerCase();
+        
+        // Clean input (strip protocol/paths if pasted as URL)
+        const domain = rawDomain.replace(/^https?:\/\//, '').split('/')[0];
+
+        if (!domain) {
+            showModalError('Please enter a valid domain name.');
+            return;
+        }
+
+        // Domain validation regex
+        const domainRegex = /^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/i;
+        if (!domainRegex.test(domain)) {
+            showModalError('Invalid domain structure (e.g., mysite.com).');
+            return;
+        }
+
+        setSaveButtonLoading(true);
+
+        try {
+            await apiRequest('/api/domains', {
+                method: 'POST',
+                body: JSON.stringify({
+                    domain: domain,
+                    is_public: publicToggle.checked
+                })
+            });
+
+            closeAddModal();
+            fetchDomains(); // Refresh table
+        } catch (err) {
+            showModalError(err.message || 'Failed to add domain. Verify DNS settings.');
+        } finally {
+            setSaveButtonLoading(false);
+        }
+    }
+
+    async function toggleVisibility(domainId, currentStatus) {
+        try {
+            await apiRequest(`/api/domains/${domainId}/visibility`, {
+                method: 'PATCH',
+                body: JSON.stringify({ is_public: !currentStatus })
+            });
+            // Local state update for instant UI response
+            domains = domains.map(d => d.id === domainId ? { ...d, is_public: !currentStatus } : d);
+            renderDomainsTable(domains);
+        } catch (err) {
+            alert(`Could not update visibility: ${err.message}`);
+        }
+    }
+
+    async function deleteDomain(domainId, domainName) {
+        if (!confirm(`Are you sure you want to delete "${domainName}"? This will stop incoming temporary emails for this gateway.`)) {
+            return;
+        }
+
+        try {
+            await apiRequest(`/api/domains/${domainId}`, { method: 'DELETE' });
+            domains = domains.filter(d => d.id !== domainId);
+            renderDomainsTable(domains);
+        } catch (err) {
+            alert(`Failed to delete domain: ${err.message}`);
+        }
+    }
+
+    // --- Render Functions ---
+    function renderDomainsTable(domainList) {
+        if (!domainsList) return;
+
+        if (!domainList || domainList.length === 0) {
+            domainsList.innerHTML = `
+                <tr>
+                    <td colspan="5" class="px-6 py-12 text-center text-slate-400 dark:text-slate-500">
+                        <div class="flex flex-col items-center justify-center gap-2">
+                            <span class="material-symbols-outlined text-3xl opacity-60">dns</span>
+                            <p class="font-medium">No custom domains added yet.</p>
+                            <p class="text-xs text-slate-400">Add a domain above to configure Cloudflare Email Routing.</p>
+                        </div>
+                    </td>
+                </tr>
+            `;
+            return;
+        }
+
+        domainsList.innerHTML = domainList.map(item => {
+            const addedDate = item.created_at 
+                ? new Date(item.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
+                : 'N/A';
+
+            return `
+                <tr class="hover:bg-slate-50/50 dark:hover:bg-white/[0.02] transition-colors">
+                    <td class="px-6 py-4 font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                        <span class="material-symbols-outlined text-slate-400 text-sm">language</span>
+                        ${escapeHtml(item.domain)}
+                    </td>
+                    <td class="px-6 py-4 font-mono text-xs text-slate-500 dark:text-slate-400">
+                        ${escapeHtml(item.imap_email || `catchall@${item.domain}`)}
+                    </td>
+                    <td class="px-6 py-4">
+                        <button 
+                            data-action="toggle-visibility" 
+                            data-id="${item.id}" 
+                            data-public="${item.is_public}"
+                            class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold transition-all ${
+                                item.is_public 
+                                    ? 'bg-emerald-100 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-500/20' 
+                                    : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-200 dark:border-slate-700'
+                            }">
+                            <span class="w-1.5 h-1.5 rounded-full ${item.is_public ? 'bg-emerald-500' : 'bg-slate-400'}"></span>
+                            ${item.is_public ? 'Public' : 'Private'}
+                        </button>
+                    </td>
+                    <td class="px-6 py-4 text-right text-xs text-slate-500 dark:text-slate-400">
+                        ${addedDate}
+                    </td>
+                    <td class="px-6 py-4 text-center">
+                        <div class="flex items-center justify-center gap-2">
+                            <button 
+                                data-action="delete-domain" 
+                                data-id="${item.id}" 
+                                data-domain="${escapeHtml(item.domain)}"
+                                class="p-1.5 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors"
+                                title="Delete Domain">
+                                <span class="material-symbols-outlined text-lg">delete</span>
+                            </button>
+                        </div>
+                    </td>
+                </tr>
+            `;
+        }).join('');
+    }
+
+    function renderLoadingState() {
+        if (domainsList) {
+            domainsList.innerHTML = `
+                <tr>
+                    <td colspan="5" class="px-6 py-12 text-center text-slate-400 dark:text-slate-500">
+                        <div class="flex items-center justify-center gap-3">
+                            <span class="material-symbols-outlined animate-spin text-xl">progress_activity</span>
+                            <span>Loading securely encrypted domains...</span>
+                        </div>
+                    </td>
+                </tr>
+            `;
+        }
+    }
+
+    function renderErrorState(message) {
+        if (domainsList) {
+            domainsList.innerHTML = `
+                <tr>
+                    <td colspan="5" class="px-6 py-8 text-center text-red-500 dark:text-red-400">
+                        <p class="font-bold">${escapeHtml(message)}</p>
+                        <button id="retry-fetch" class="mt-3 text-xs underline hover:text-red-600">Try Again</button>
+                    </td>
+                </tr>
+            `;
+            document.getElementById('retry-fetch')?.addEventListener('click', fetchDomains);
+        }
+    }
+
+    // --- Modal Controls ---
+    function closeAddModal() {
+        if (addModal) addModal.classList.add('hidden');
+        if (domainInput) domainInput.value = '';
+        if (publicToggle) publicToggle.checked = false;
+        clearModalError();
+    }
+
+    function showModalError(msg) {
+        if (modalError) {
+            modalError.textContent = msg;
+            modalError.classList.remove('hidden');
+        }
+    }
+
+    function clearModalError() {
+        if (modalError) {
+            modalError.textContent = '';
+            modalError.classList.add('hidden');
+        }
+    }
+
+    function setSaveButtonLoading(isLoading) {
+        if (!saveDomainBtn) return;
+        saveDomainBtn.disabled = isLoading;
+        saveDomainBtn.innerHTML = isLoading 
+            ? `<span class="material-symbols-outlined animate-spin text-sm">progress_activity</span> Saving Gateway...`
+            : `<span class="material-symbols-outlined text-sm">cloud_upload</span> Integrate Gateway`;
+    }
+
+    // --- Helpers ---
+    function escapeHtml(str) {
+        return String(str ?? '').replace(/[&<>"']/g, match => ({
+            '&': '&amp;',
+            '<': '&lt;',
+            '>': '&gt;',
+            '"': '&quot;',
+            "'": '&#39;'
+        }[match]));
+    }
+
+    // --- Event Listeners ---
+    if (saveDomainBtn) {
+        saveDomainBtn.addEventListener('click', handleAddDomain);
+    }
+
+    if (domainInput) {
+        domainInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') handleAddDomain();
+        });
+    }
+
+    // Modal dismissal key press (Esc)
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && addModal && !addModal.classList.contains('hidden')) {
+            closeAddModal();
+        }
+    });
+
+    // Delegate actions inside table
+    if (domainsList) {
+        domainsList.addEventListener('click', (e) => {
+            const toggleBtn = e.target.closest('[data-action="toggle-visibility"]');
+            const deleteBtn = e.target.closest('[data-action="delete-domain"]');
+
+            if (toggleBtn) {
+                const id = toggleBtn.dataset.id;
+                const isPublic = toggleBtn.dataset.public === 'true';
+                toggleVisibility(id, isPublic);
+            }
+
+            if (deleteBtn) {
+                const id = deleteBtn.dataset.id;
+                const domain = deleteBtn.dataset.domain;
+                deleteDomain(id, domain);
+            }
+        });
+    }
+
+    // Logout handling
+    if (logoutBtn) {
+        logoutBtn.addEventListener('click', async () => {
+            try {
+                await apiRequest('/api/logout', { method: 'POST' });
+            } catch (e) {
+                // Ignore failure and redirect anyway
+            } finally {
+                window.location.href = '/login';
+            }
+        });
+    }
+
+    // Initial load
+    fetchDomains();
+});

@@ -1,0 +1,884 @@
+/**
+ * No Mail - Main Temporary Mail & Account Interface
+ * Fully integrated script with authentication, domain fetching, inbox auto-refresh,
+ * history tracking, and HTML email modal rendering.
+ */
+
+document.addEventListener('DOMContentLoaded', () => {
+    // --- State Variables ---
+    let currentEmail = localStorage.getItem('nomail_current_email') || '';
+    let emailCache = [];
+    let pollInterval = null;
+    let selectedEmailForModal = null;
+
+    // --- DOM Selectors ---
+    const emailAddressText = document.getElementById('email-address-text');
+    const copyBtn = document.getElementById('copy-btn');
+    const generateBtn = document.getElementById('generate-btn');
+    const customBtn = document.getElementById('custom-btn');
+    const domainGenerateBtn = document.getElementById('domain-generate-btn');
+    const mobileGenerateBtn = document.getElementById('mobile-generate-btn');
+    const manualRefreshBtn = document.getElementById('manual-refresh-btn');
+    const mobileRefreshBtn = document.getElementById('mobile-refresh-btn');
+    const inboxContainer = document.getElementById('inbox-container');
+    const unreadCount = document.getElementById('unread-count');
+    const toast = document.getElementById('toast');
+
+    // Modals & Controls
+    const loginModal = document.getElementById('login-modal');
+    const profileNavBtn = document.getElementById('profile-nav-btn');
+    const authEmail = document.getElementById('auth-email');
+    const authPass = document.getElementById('auth-pass');
+    const authLoginBtn = document.getElementById('auth-login-btn');
+    const authSignupBtn = document.getElementById('auth-signup-btn');
+    const authError = document.getElementById('auth-error');
+    const authSuccess = document.getElementById('auth-success');
+
+    const inputModal = document.getElementById('input-modal');
+    const inputModalTitle = document.getElementById('input-modal-title');
+    const inputModalDesc = document.getElementById('input-modal-desc');
+    const inputModalField = document.getElementById('input-modal-field');
+    const domainSelect = document.getElementById('domain-select');
+    const inputModalSubmit = document.getElementById('input-modal-submit');
+    const inputModalBtnText = document.getElementById('input-modal-btn-text');
+    const inputModalError = document.getElementById('input-modal-error');
+    const closeInputModal = document.getElementById('close-input-modal');
+    const modalHistorySection = document.getElementById('modal-history-section');
+    const modalHistoryList = document.getElementById('modal-history-list');
+
+    const emailModal = document.getElementById('email-modal');
+    const modalSubject = document.getElementById('modal-subject');
+    const modalFrom = document.getElementById('modal-from');
+    const modalDate = document.getElementById('modal-date');
+    const modalIframe = document.getElementById('modal-iframe');
+    const closeEmailModal = document.getElementById('close-email-modal');
+    const downloadEmlBtn = document.getElementById('download-eml-btn');
+
+    const recoveryBtns = document.querySelectorAll('.recovery-btn');
+    const privacyNotice = document.getElementById('privacy-notice');
+    const closePrivacyBtn = document.getElementById('close-privacy-btn');
+
+    // --- API & Auth Helpers ---
+    function getAuthHeader() {
+        const token = localStorage.getItem('supabase_token');
+        return token ? { 'Authorization': `Bearer ${token}` } : {};
+    }
+
+    async function apiFetch(url, options = {}) {
+        const headers = {
+            'Content-Type': 'application/json',
+            ...getAuthHeader(),
+            ...(options.headers || {})
+        };
+
+        try {
+            const response = await fetch(url, { ...options, headers });
+            const data = await response.json();
+            
+            if (!response.ok) {
+                throw new Error(data.error || data.message || `HTTP error ${response.status}`);
+            }
+            return data;
+        } catch (err) {
+            console.error(`[API Error] ${url}:`, err);
+            throw err;
+        }
+    }
+
+    // --- Domain Loading ---
+    async function loadDomains() {
+        try {
+            const domains = await apiFetch('/api/domains/public');
+            if (domainSelect && Array.isArray(domains) && domains.length > 0) {
+                domainSelect.innerHTML = domains.map(d => `<option value="${d}" class="bg-white dark:bg-slate-900">${d}</option>`).join('');
+            }
+        } catch (err) {
+            console.warn('Could not load dynamic domains, using fallback domain.');
+        }
+    }
+
+    // --- Mail Generation & Persistence ---
+    function generateRandomPrefix() {
+        return 'temp_' + Math.random().toString(36).substring(2, 10);
+    }
+
+    function setMailAddress(address) {
+        currentEmail = address.toLowerCase().trim();
+        localStorage.setItem('nomail_current_email', currentEmail);
+        
+        if (emailAddressText) {
+            emailAddressText.textContent = currentEmail;
+        }
+
+        saveToVaultHistory(currentEmail);
+        fetchInbox();
+        restartPolling();
+    }
+
+    function createRandomMail() {
+        const domain = domainSelect && domainSelect.value ? domainSelect.value : 'bbinl.site';
+        const newMail = `${generateRandomPrefix()}@${domain}`;
+        setMailAddress(newMail);
+        showToast('New temporary mail generated!');
+    }
+
+    // --- Vault / History Storage ---
+    function saveToVaultHistory(email) {
+        if (!email) return;
+        let history = JSON.parse(localStorage.getItem('nomail_vault') || '[]');
+        if (!history.includes(email)) {
+            history.unshift(email);
+            if (history.length > 15) history.pop();
+            localStorage.setItem('nomail_vault', JSON.stringify(history));
+        }
+    }
+
+    function renderVaultHistory() {
+        if (!modalHistoryList) return;
+        const history = JSON.parse(localStorage.getItem('nomail_vault') || '[]');
+
+        if (history.length === 0) {
+            modalHistoryList.innerHTML = '<p class="text-xs text-slate-400 italic">No previous mail addresses found.</p>';
+            return;
+        }
+
+        modalHistoryList.innerHTML = history.map(addr => `
+            <button class="w-full text-left px-3 py-2 rounded-lg text-xs font-mono font-medium truncate flex items-center justify-between group transition-all" onclick="selectVaultAddress('${escapeHtml(addr)}')">
+                <span class="truncate">${escapeHtml(addr)}</span>
+                <span class="material-symbols-outlined text-xs opacity-0 group-hover:opacity-100 transition-opacity">arrow_forward</span>
+            </button>
+        `).join('');
+    }
+
+    window.selectVaultAddress = function(address) {
+        setMailAddress(address);
+        hideInputModal();
+        showToast('Switched to selected vault address!');
+    };
+
+    // --- Inbox & Polling ---
+    async function fetchInbox() {
+        if (!currentEmail) return;
+
+        try {
+            const data = await apiFetch(`/api/get_emails?email=${encodeURIComponent(currentEmail)}`);
+            const emails = data.emails || [];
+            emailCache = emails;
+
+            renderInbox(emails);
+        } catch (err) {
+            if (inboxContainer) {
+                inboxContainer.innerHTML = `
+                    <div class="glass-box p-6 rounded-xl text-center text-red-500 text-xs font-bold">
+                        Failed to synchronize inbox. <button onclick="fetchInbox()" class="underline ml-1">Retry</button>
+                    </div>
+                `;
+            }
+        }
+    }
+
+    function renderInbox(emails) {
+        if (!inboxContainer) return;
+
+        if (unreadCount) {
+            unreadCount.textContent = `${emails.length} Messages`;
+        }
+
+        if (emails.length === 0) {
+            inboxContainer.innerHTML = `
+                <div class="glass-box p-8 rounded-xl flex flex-col items-center justify-center text-center transition-all border border-dashed border-slate-300 dark:border-slate-600/50">
+                    <div class="w-16 h-16 rounded-full bg-slate-100 dark:bg-slate-800/50 flex items-center justify-center mb-3">
+                        <span class="material-symbols-outlined text-4xl text-slate-400 dark:text-slate-500">hourglass_empty</span>
+                    </div>
+                    <h3 class="text-base font-bold text-slate-800 dark:text-white">Awaiting Incoming Packets</h3>
+                    <p class="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-xs mx-auto">Emails sent to <span class="font-bold text-primary">${escapeHtml(currentEmail)}</span> will appear here automatically.</p>
+                </div>
+            `;
+            return;
+        }
+
+        inboxContainer.innerHTML = emails.map(m => {
+            const dateStr = m.date ? new Date(m.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+            return `
+                <div onclick="openEmailModal('${m.id}')" class="group">
+                    <div class="w-10 h-10 rounded-lg flex items-center justify-center shrink-0 font-bold text-sm">
+                        <span class="material-symbols-outlined">mail</span>
+                    </div>
+                    <div class="flex-1 min-w-0">
+                        <div class="flex items-center justify-between mb-0.5">
+                            <h4 class="font-bold truncate pr-2">${escapeHtml(m.from)}</h4>
+                            <span class="text-on-surface-variant text-xs shrink-0">${dateStr}</span>
+                        </div>
+                        <p class="font-semibold text-xs text-slate-800 dark:text-slate-200 truncate mb-0.5">${escapeHtml(m.subject)}</p>
+                        <p class="truncate text-xs text-slate-400">${escapeHtml(m.snippet || 'No preview available')}</p>
+                    </div>
+                </div>
+            `;
+        }).join('');
+    }
+
+    function restartPolling() {
+        if (pollInterval) clearInterval(pollInterval);
+        pollInterval = setInterval(fetchInbox, 5000);
+    }
+
+    // --- Email Modal ---
+    window.openEmailModal = function(id) {
+        const email = emailCache.find(e => e.id === id);
+        if (!email) return;
+
+        selectedEmailForModal = email;
+
+        if (modalSubject) modalSubject.textContent = email.subject || '(No Subject)';
+        if (modalFrom) modalFrom.textContent = email.from || 'Unknown Sender';
+        if (modalDate) modalDate.textContent = email.date ? new Date(email.date).toLocaleString() : '';
+
+        if (modalIframe) {
+            const htmlContent = email.html || `<div style="font-family: sans-serif; padding: 20px; color: #333;">${escapeHtml(email.snippet)}</div>`;
+            modalIframe.srcdoc = `
+                <!DOCTYPE html>
+                <html>
+                <head>
+                    <meta charset="utf-8">
+                    <style>body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 16px; line-height: 1.5; color: #1e293b; }</style>
+                </head>
+                <body>${htmlContent}</body>
+                </html>
+            `;
+        }
+
+        if (emailModal) {
+            emailModal.classList.remove('hidden');
+            setTimeout(() => {
+                emailModal.classList.remove('opacity-0');
+                emailModal.children[0].classList.remove('scale-95');
+            }, 10);
+        }
+    };
+
+    function hideEmailModal() {
+        if (!emailModal) return;
+        emailModal.children[0].classList.add('scale-95');
+        emailModal.classList.add('opacity-0');
+        setTimeout(() => {
+            emailModal.classList.add('hidden');
+        }, 300);
+    }
+
+    // --- Modal Helpers ---
+    function showInputModal(title, desc, btnText, isVaultMode = false) {
+        if (inputModalTitle) inputModalTitle.textContent = title;
+        if (inputModalDesc) inputModalDesc.textContent = desc;
+        if (inputModalBtnText) inputModalBtnText.textContent = btnText;
+
+        if (modalHistorySection) {
+            if (isVaultMode) {
+                renderVaultHistory();
+                modalHistorySection.classList.remove('hidden');
+            } else {
+                modalHistorySection.classList.add('hidden');
+            }
+        }
+
+        hideInputError();
+
+        if (inputModal) {
+            inputModal.classList.remove('hidden');
+            setTimeout(() => {
+                inputModal.classList.remove('opacity-0');
+                inputModal.children[0].classList.remove('translate-y-full');
+                inputModal.children[0].classList.remove('md:scale-95');
+            }, 10);
+        }
+    }
+
+    function hideInputModal() {
+        if (!inputModal) return;
+        inputModal.children[0].classList.add('translate-y-full');
+        inputModal.children[0].classList.add('md:scale-95');
+        inputModal.classList.add('opacity-0');
+        setTimeout(() => {
+            inputModal.classList.add('hidden');
+        }, 300);
+    }
+
+    function showInputError(msg) {
+        if (inputModalError) {
+            const errSpan = inputModalError.querySelector('.error-text');
+            if (errSpan) errSpan.textContent = msg;
+            inputModalError.classList.remove('hidden');
+        }
+    }
+
+    function hideInputError() {
+        if (inputModalError) inputModalError.classList.add('hidden');
+    }
+
+    // --- Authentication Operations ---
+    async function handleAuth(type) {
+        const email = authEmail?.value.trim();
+        const password = authPass?.value.trim();
+
+        if (!email || !password) {
+            showAuthStatus('Please enter both email and password.', 'error');
+            return;
+        }
+
+        const endpoint = type === 'signup' ? '/api/auth/signup' : '/api/auth/login';
+
+        try {
+            const data = await apiFetch(endpoint, {
+                method: 'POST',
+                body: JSON.stringify({ email, password })
+            });
+
+            if (data.session) {
+                localStorage.setItem('supabase_token', data.session);
+                showAuthStatus('Authentication successful! Redirecting...', 'success');
+                setTimeout(() => {
+                    if (loginModal) loginModal.classList.add('hidden');
+                    window.location.href = '/dashboard';
+                }, 1000);
+            } else if (data.message) {
+                showAuthStatus(data.message, 'success');
+            }
+        } catch (err) {
+            showAuthStatus(err.message || 'Authentication failed', 'error');
+        }
+    }
+
+    function showAuthStatus(msg, type) {
+        if (authError && authSuccess) {
+            if (type === 'error') {
+                authSuccess.classList.add('hidden');
+                authError.querySelector('.msg').textContent = msg;
+                authError.classList.remove('hidden');
+            } else {
+                authError.classList.add('hidden');
+                authSuccess.querySelector('.msg').textContent = msg;
+                authSuccess.classList.remove('hidden');
+            }
+        }
+    }
+
+    // --- Toast Notification ---
+    function showToast(message = 'Copied to clipboard!') {
+        if (!toast) return;
+        const msgPara = toast.querySelector('p');
+        if (msgPara) msgPara.textContent = message;
+
+        toast.classList.remove('opacity-0', 'pointer-events-none', '-translate-y-4');
+        setTimeout(() => {
+            toast.classList.add('opacity-0', 'pointer-events-none', '-translate-y-4');
+        }, 2500);
+    }
+
+    // --- Event Listeners ---
+    if (copyBtn) {
+        copyBtn.addEventListener('click', () => {
+            if (!currentEmail) return;
+            navigator.clipboard.writeText(currentEmail).then(() => showToast());
+        });
+    }
+
+    if (generateBtn) generateBtn.addEventListener('click', createRandomMail);
+    if (mobileGenerateBtn) mobileGenerateBtn.addEventListener('click', createRandomMail);
+
+    if (customBtn) {
+        customBtn.addEventListener('click', () => {
+            if (inputModalField) inputModalField.value = '';
+            showInputModal('Custom Email', 'Specify a custom username prefix and select a domain.', 'Set Custom Mail', false);
+        });
+    }
+
+    if (domainGenerateBtn) {
+        domainGenerateBtn.addEventListener('click', () => {
+            if (inputModalField) inputModalField.value = generateRandomPrefix();
+            showInputModal('Domain Specific', 'Select an integrated domain to attach to your prefix.', 'Generate Mail', false);
+        });
+    }
+
+    if (recoveryBtns) {
+        recoveryBtns.forEach(btn => {
+            btn.addEventListener('click', () => {
+                showInputModal('Vault Recovery', 'Access previously generated session addresses.', 'Load Address', true);
+            });
+        });
+    }
+
+    if (inputModalSubmit) {
+        inputModalSubmit.addEventListener('click', () => {
+            const prefix = inputModalField ? inputModalField.value.trim() : '';
+            const domain = domainSelect ? domainSelect.value : 'bbinl.site';
+
+            if (!prefix) {
+                showInputError('Username prefix is required.');
+                return;
+            }
+
+            const cleanPrefix = prefix.replace(/[^a-zA-Z0-9._-]/g, '');
+            if (!cleanPrefix) {
+                showInputError('Prefix contains invalid characters.');
+                return;
+            }
+
+            setMailAddress(`${cleanPrefix}@${domain}`);
+            hideInputModal();
+            showToast('Custom mailbox configured!');
+        });
+    }
+
+    if (closeInputModal) closeInputModal.addEventListener('click', hideInputModal);
+    if (closeEmailModal) closeEmailModal.addEventListener('click', hideEmailModal);
+
+    if (manualRefreshBtn) manualRefreshBtn.addEventListener('click', fetchInbox);
+    if (mobileRefreshBtn) mobileRefreshBtn.addEventListener('click', fetchInbox);
+
+    if (profileNavBtn) {
+        profileNavBtn.addEventListener('click', () => {
+            const token = localStorage.getItem('supabase_token');
+            if (token) {
+                window.location.href = '/dashboard';
+            } else if (loginModal) {
+                loginModal.classList.remove('hidden');
+            }
+        });
+    }
+
+    if (authLoginBtn) authLoginBtn.addEventListener('click', () => handleAuth('login'));
+    if (authSignupBtn) authSignupBtn.addEventListener('click', () => handleAuth('signup'));
+
+    if (downloadEmlBtn) {
+        downloadEmlBtn.addEventListener('click', () => {
+            if (!selectedEmailForModal) return;
+            const content = selectedEmailForModal.html || selectedEmailForModal.snippet || '';
+            const blob = new Blob([content], { type: 'message/rfc822' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `${selectedEmailForModal.subject || 'message'}.eml`;
+            a.click();
+            URL.revokeObjectURL(url);
+        });
+    }
+
+    if (closePrivacyBtn && privacyNotice) {
+        closePrivacyBtn.addEventListener('click', () => privacyNotice.classList.add('hidden'));
+    }
+
+    // --- Utility Helper ---
+    function escapeHtml(str) {
+        return String(str || '').replace(/[&<>"']/g, match => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[match]));
+    }
+
+    // --- Initial Boot Sequence ---
+    async function boot() {
+        await loadDomains();
+        if (!currentEmail) {
+            createRandomMail();
+        } else {
+            setMailAddress(currentEmail);
+        }
+    }
+
+    boot();
+});
+      <p class="font-bold text-slate-800 dark:text-white text-xs tracking-wide">Copied to clipboard!</p>
+    </div>
+
+    <div id="email-modal"
+        class="fixed inset-0 z-[200] hidden flex items-center justify-center p-2 md:p-6 bg-slate-900/60 dark:bg-black/80 backdrop-blur-md transition-all opacity-0 duration-300">
+        <div
+            class="bg-white dark:bg-[#0f172a] w-full max-w-4xl h-[90vh] md:h-[85vh] rounded-2xl md:rounded-3xl shadow-2xl flex flex-col overflow-hidden transform scale-95 transition-all duration-300 border border-slate-200 dark:border-white/10">
+            <div
+                class="flex justify-between items-start p-4 md:p-5 border-b border-slate-100 dark:border-white/5 bg-slate-50 dark:bg-[#020617]/50">
+                <div class="flex-1 pr-4">
+                    <div class="flex items-center gap-2 mb-1">
+                        <span
+                            class="px-2 py-0.5 rounded bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-400 text-[10px] font-bold uppercase tracking-wider">Message</span>
+                        <p class="text-xs text-slate-500 dark:text-slate-400 font-medium"><span
+                                id="modal-date">Date</span></p>
+                    </div>
+                    <h3 id="modal-subject"
+                        class="font-headline font-bold text-lg md:text-xl text-slate-900 dark:text-white leading-tight mb-2">
+                        Subject</h3>
+                    <div class="flex items-center gap-2">
+                        <div
+                            class="w-6 h-6 rounded-full bg-slate-200 dark:bg-slate-700 flex items-center justify-center">
+                            <span class="material-symbols-outlined text-xs text-slate-600 dark:text-white">person</span>
+                        </div>
+                        <p class="text-xs text-slate-600 dark:text-slate-300"><span id="modal-from"
+                                class="font-semibold text-slate-900 dark:text-white">Sender</span></p>
+                    </div>
+                </div>
+                <div class="flex gap-2 shrink-0">
+                    <button id="download-eml-btn"
+                        class="p-2 bg-slate-100 dark:bg-white/5 hover:bg-blue-100 dark:hover:bg-blue-500/20 text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 rounded-xl transition-colors"
+                        title="Download .eml">
+                        <span class="material-symbols-outlined text-sm">download</span>
+                    </button>
+                    <button id="close-email-modal"
+                        class="p-2 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-red-500/20 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-red-400 rounded-xl transition-colors">
+                        <span class="material-symbols-outlined text-sm">close</span>
+                    </button>
+                </div>
+            </div>
+            <div class="flex-1 bg-white relative flex flex-col overflow-hidden">
+                <div class="absolute inset-0 bg-slate-50 flex items-center justify-center -z-10">
+                    <div class="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
+                </div>
+                <iframe id="modal-iframe" class="flex-1 w-full border-none bg-white z-10"
+                    sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-scripts"></iframe>
+                <div id="modal-attachments"
+                    class="hidden p-3 bg-slate-50 border-t border-slate-200 flex gap-2 overflow-x-auto whitespace-nowrap z-20 shadow-inner">
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div id="input-modal"
+        class="fixed inset-0 z-[200] hidden flex items-end md:items-center justify-center p-0 md:p-4 bg-slate-900/60 dark:bg-black/80 backdrop-blur-md transition-all opacity-0 duration-300">
+        <div
+            class="glass-box w-full max-w-sm rounded-t-3xl md:rounded-2xl shadow-2xl flex flex-col overflow-hidden transform translate-y-full md:translate-y-0 md:scale-95 transition-all duration-300 border !border-slate-200 dark:!border-white/10 !bg-white/95 dark:!bg-[#0f172a]/90">
+            <div class="p-5 md:p-6 space-y-4">
+                <div class="flex justify-between items-start">
+                    <div class="flex items-center gap-3">
+                        <div
+                            class="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-500/10 text-blue-600 dark:text-blue-400 flex items-center justify-center shadow-inner">
+                            <span id="input-modal-icon" class="material-symbols-outlined text-xl">edit</span>
+                        </div>
+                        <div>
+                            <h3 id="input-modal-title"
+                                class="font-headline font-bold text-lg md:text-xl text-slate-900 dark:text-white">Title
+                            </h3>
+                            <p id="input-modal-desc" class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                                Description</p>
+                        </div>
+                    </div>
+                    <button id="close-input-modal"
+                        class="p-1.5 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 text-slate-500 dark:text-slate-400 rounded-full transition-colors">
+                        <span class="material-symbols-outlined text-xs">close</span>
+                    </button>
+                </div>
+
+                <div class="space-y-3 pt-1">
+                    <div class="flex items-center gap-2">
+                        <input type="text" id="input-modal-field" placeholder="username" autocomplete="off"
+                            class="w-1/2 bg-slate-50 dark:bg-black/40 border border-slate-200 dark:border-white/10 rounded-lg px-3 py-2.5 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 text-slate-800 dark:text-white transition-all text-sm font-medium">
+                        <div id="input-modal-at"
+                            class="w-8 h-8 flex items-center justify-center bg-slate-100 dark:bg-white/5 rounded-full text-slate-500 text-xs font-black">
+                            @</div>
+                        <select id="domain-select"
+                            class="w-1/2 bg-slate-50 dark:bg-black/40 border border-slate-200 dark:border-white/10 rounded-lg px-3 py-2.5 focus:outline-none focus:border-blue-500 text-slate-800 dark:text-white transition-all text-sm font-medium">
+                            <option value="bbinl.site" class="bg-white dark:bg-slate-900">bbinl.site</option>
+                        </select>
+                    </div>
+                    <p id="input-modal-error"
+                        class="text-red-500 dark:text-red-400 bg-red-50 dark:bg-red-400/10 px-3 py-2 rounded-lg text-xs font-bold hidden border border-red-100 dark:border-red-400/20 flex gap-2 items-center">
+                        <span class="material-symbols-outlined text-sm">warning</span> <span
+                            class="error-text">Error</span>
+                    </p>
+                </div>
+
+                <button id="input-modal-submit"
+                    class="w-full py-3 btn-gradient text-white rounded-lg text-sm font-bold transition-all active:scale-95 shadow-md flex items-center justify-center gap-2 mt-2">
+                    <span id="input-modal-btn-text">Action</span>
+                    <span class="material-symbols-outlined text-xs">arrow_forward</span>
+                </button>
+
+                <div id="modal-history-section" class="hidden pt-4 mt-3 border-t border-slate-100 dark:border-white/10">
+                    <h4 class="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-2 pl-1">Vault Records
+                    </h4>
+                    <div id="modal-history-list" class="space-y-2 max-h-40 overflow-y-auto pr-2">
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Login/Signup Modal -->
+    <div id="login-modal"
+        class="fixed inset-0 z-[200] hidden bg-slate-900/60 dark:bg-black/80 backdrop-blur-md flex items-center justify-center p-4 transition-all opacity-100 duration-300">
+        <div
+            class="glass-box !bg-white/95 dark:!bg-[#0f172a]/95 rounded-2xl w-full max-w-sm p-6 shadow-2xl border !border-slate-200 dark:!border-white/10">
+            <div class="flex justify-between items-center mb-6">
+                <h2 class="text-xl font-headline font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <div
+                        class="w-8 h-8 rounded-lg bg-blue-50 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 flex items-center justify-center">
+                        <span class="material-symbols-outlined text-sm">shield_person</span>
+                    </div>
+                    Account Access
+                </h2>
+                <button onclick="document.getElementById('login-modal').classList.add('hidden')"
+                    class="text-slate-400 hover:text-slate-700 dark:hover:text-white p-2 rounded-full hover:bg-slate-100 dark:hover:bg-white/5 transition"><span
+                        class="material-symbols-outlined text-sm">close</span></button>
+            </div>
+
+            <div class="space-y-4">
+                <div>
+                    <label
+                        class="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5 pl-1">Admin
+                        Email</label>
+                    <input type="email" id="auth-email" placeholder="admin@domain.com"
+                        class="w-full bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 text-slate-900 dark:text-white rounded-lg px-3 py-2.5 text-sm outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all">
+                </div>
+                <div>
+                    <label
+                        class="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5 pl-1">Master
+                        Password</label>
+                    <div class="relative">
+                        <input type="password" id="auth-pass" placeholder="••••••••"
+                            class="w-full bg-slate-50 dark:bg-black/50 border border-slate-200 dark:border-white/10 text-slate-900 dark:text-white rounded-lg px-3 py-2.5 text-sm outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 transition-all pr-10">
+                        <button type="button"
+                            onclick="const p=document.getElementById('auth-pass'); const i=this.querySelector('span'); if(p.type==='password'){p.type='text';i.textContent='visibility_off';}else{p.type='password';i.textContent='visibility';}"
+                            class="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-white transition-colors p-1.5 flex items-center justify-center rounded-lg hover:bg-slate-100 dark:hover:bg-white/5">
+                            <span class="material-symbols-outlined text-xs">visibility</span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="flex gap-3 pt-3">
+                    <button id="auth-login-btn"
+                        class="flex-1 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 text-slate-700 dark:text-white rounded-lg py-2.5 font-bold transition-all text-xs">Sign
+                        In</button>
+                    <button id="auth-signup-btn"
+                        class="flex-1 btn-gradient text-white rounded-lg py-2.5 font-bold transition-all shadow-md text-xs">Sign
+                        Up</button>
+                </div>
+                <div class="mt-3 p-2.5 rounded-lg bg-slate-50 dark:bg-black/40 border border-slate-200 dark:border-white/5 hidden"
+                    id="auth-status-box">
+                    <p id="auth-error"
+                        class="text-[10px] text-red-500 dark:text-red-400 font-bold flex gap-1.5 items-center hidden">
+                        <span class="material-symbols-outlined text-xs">error</span> <span class="msg"></span>
+                    </p>
+                    <p id="auth-success"
+                        class="text-[10px] text-green-600 dark:text-green-400 font-bold flex gap-1.5 items-center hidden">
+                        <span class="material-symbols-outlined text-xs">check_circle</span> <span class="msg"></span>
+                    </p>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Custom Domain Modal -->
+    <div id="custom-domain-modal"
+        class="fixed inset-0 z-[200] hidden flex items-center justify-center p-4 bg-slate-900/60 dark:bg-black/80 backdrop-blur-md transition-all opacity-0 duration-300">
+        <div
+            class="glass-box w-full max-w-md rounded-2xl shadow-2xl flex flex-col overflow-hidden transform scale-95 transition-all duration-300 border !border-slate-200 dark:!border-white/10 !bg-white/95 dark:!bg-[#0f172a]/95">
+            <div class="p-6 space-y-4">
+                <div class="flex justify-between items-start">
+                    <div class="flex items-center gap-3">
+                        <div
+                            class="w-10 h-10 rounded-xl bg-orange-50 dark:bg-orange-500/10 text-orange-600 dark:text-orange-400 flex items-center justify-center shadow-inner">
+                            <span class="material-symbols-outlined text-xl">settings_ethernet</span>
+                        </div>
+                        <div>
+                            <h3 class="font-headline font-bold text-lg md:text-xl text-slate-900 dark:text-white">Use
+                                Your Own Domain</h3>
+                            <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">Connect your domain via
+                                Cloudflare Email Routing</p>
+                        </div>
+                    </div>
+                    <button id="close-custom-domain-modal"
+                        class="p-1.5 bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 text-slate-500 dark:text-slate-400 rounded-full transition-colors">
+                        <span class="material-symbols-outlined text-xs">close</span>
+                    </button>
+                </div>
+
+                <div class="space-y-4 pt-2">
+                    <div
+                        class="bg-blue-50 dark:bg-blue-500/10 p-4 rounded-xl border border-blue-100 dark:border-blue-500/20">
+                        <h4 class="text-xs font-bold text-blue-700 dark:text-blue-400 mb-2 flex items-center gap-2">
+                            <span class="material-symbols-outlined text-sm">info</span>
+                            Setup Instructions
+                        </h4>
+                        <ol class="text-[11px] text-slate-600 dark:text-slate-300 space-y-2 ml-4 list-decimal">
+                            <li>Go to <b>Cloudflare Dashboard</b> > Choose your domain.</li>
+                            <li>Navigate to <b>Email</b> > <b>Email Routing</b>.</li>
+                            <li>Create a <b>Custom Address</b> (e.g., <code>*@yourdomain.com</code>).</li>
+                            <li>Set Action to <b>Forward to email</b>.</li>
+                            <li>Set Destination to your unique No Mail address:</li>
+                        </ol>
+                    </div>
+
+                    <div class="relative group">
+                        <div
+                            class="absolute -inset-1 bg-gradient-to-r from-orange-400 to-red-400 rounded-xl blur opacity-20 transition">
+                        </div>
+                        <div
+                            class="relative bg-white dark:bg-black/40 border border-slate-200 dark:border-white/10 rounded-xl p-3 flex items-center justify-between">
+                            <code id="forwarding-address"
+                                class="text-sm font-bold text-slate-800 dark:text-white">loading...</code>
+                            <button id="copy-forward-btn"
+                                class="p-2 bg-slate-100 dark:bg-white/5 hover:bg-orange-100 dark:hover:bg-orange-400/20 text-orange-600 dark:text-orange-400 rounded-lg transition-all">
+                                <span class="material-symbols-outlined text-sm">content_copy</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <p class="text-[10px] text-slate-500 dark:text-slate-400 text-center italic">
+                        Any email sent to your domain will now appear in this No Mail inbox!
+                    </p>
+                </div>
+
+                <button id="start-tracking-btn"
+                    class="w-full py-3 btn-gradient text-white rounded-lg text-sm font-bold transition-all active:scale-95 shadow-md">
+                    Got it, Start Tracking
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Theme Logic for the toggle -->
+    <script>
+        const themeToggleBtn = document.getElementById('theme-toggle');
+        if (themeToggleBtn) {
+            themeToggleBtn.addEventListener('click', () => {
+                const isDark = document.documentElement.classList.contains('dark');
+                const newTheme = isDark ? 'light' : 'dark';
+                applyTheme(newTheme);
+                localStorage.setItem('theme', newTheme);
+            });
+        }
+    </script>
+    <!-- Required JS hook to fix the JS login status display since I changed the HTML structure slightly for errors -->
+    <script>
+        const observeDOM = new MutationObserver((mutations) => {
+            const errNode = document.getElementById('auth-error');
+            const sucNode = document.getElementById('auth-success');
+            const box = document.getElementById('auth-status-box');
+            if (!errNode || !sucNode || !box) return;
+
+            mutations.forEach((mutation) => {
+                if (mutation.target === errNode && errNode.textContent) {
+                    const msgSpan = errNode.querySelector('.msg');
+                    if (msgSpan) msgSpan.textContent = errNode.childNodes[errNode.childNodes.length - 1].textContent;
+                    if (!errNode.classList.contains('hidden')) box.classList.remove('hidden');
+                }
+                if (mutation.target === sucNode && sucNode.textContent) {
+                    const msgSpan = sucNode.querySelector('.msg');
+                    if (msgSpan) msgSpan.textContent = sucNode.childNodes[sucNode.childNodes.length - 1].textContent;
+                    if (!sucNode.classList.contains('hidden')) box.classList.remove('hidden');
+                }
+            });
+        });
+        const errNode = document.getElementById('auth-error');
+        const sucNode = document.getElementById('auth-success');
+        if (errNode) observeDOM.observe(errNode, { childList: true, characterData: true, subtree: true });
+        if (sucNode) observeDOM.observe(sucNode, { childList: true, characterData: true, subtree: true });
+
+        const inputErr = document.getElementById('input-modal-error');
+        if (inputErr) {
+            new MutationObserver((m) => {
+                if (inputErr.textContent) {
+                    const msgSpan = inputErr.querySelector('.error-text');
+                    if (msgSpan) msgSpan.textContent = inputErr.childNodes[inputErr.childNodes.length - 1].textContent;
+                }
+            }).observe(inputErr, { childList: true, characterData: true, subtree: true });
+        }
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/postal-mime@1.0.11/dist/postal-mime.min.js"></script>
+    <script src="/static/js/script.js?v=10"></script>
+
+    <style>
+        #inbox-container>div[onclick] {
+            background: rgba(255, 255, 255, 0.7);
+            backdrop-filter: blur(12px);
+            border: 1px solid rgba(0, 0, 0, 0.05);
+            padding: 1rem;
+            border-radius: 0.75rem;
+            display: flex;
+            gap: 1rem;
+            transition: all 0.2s;
+            cursor: pointer;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05);
+            margin-bottom: 0.5rem;
+        }
+
+        .dark #inbox-container>div[onclick] {
+            background: rgba(30, 41, 59, 0.6);
+            border-color: rgba(255, 255, 255, 0.08);
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+        }
+
+        #inbox-container>div[onclick]:hover {
+            background: rgba(255, 255, 255, 0.9);
+            border-color: rgba(59, 130, 246, 0.3);
+            transform: translateY(-2px);
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1);
+        }
+
+        .dark #inbox-container>div[onclick]:hover {
+            background: rgba(51, 65, 85, 0.8);
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.2);
+        }
+
+        #inbox-container>div[onclick]>div:first-child {
+            background: linear-gradient(135deg, #2563eb10, #8b5cf610);
+            color: #3b82f6;
+            border: 1px solid rgba(37, 99, 235, 0.1);
+        }
+
+        .dark #inbox-container>div[onclick]>div:first-child {
+            background: linear-gradient(135deg, #3b82f640, #8b5cf640);
+            color: #60a5fa;
+            border: 1px solid rgba(59, 130, 246, 0.2);
+        }
+
+        #inbox-container>div[onclick] h4 {
+            color: #0f172a;
+            font-family: 'Outfit', sans-serif;
+            font-size: 1rem;
+        }
+
+        .dark #inbox-container>div[onclick] h4 {
+            color: #f8fafc;
+        }
+
+        #inbox-container>div[onclick] p {
+            color: #64748b;
+            font-size: 0.8rem;
+        }
+
+        .dark #inbox-container>div[onclick] p {
+            color: #94a3b8;
+        }
+
+        #inbox-container>div[onclick] span.text-on-surface-variant {
+            color: #94a3b8;
+        }
+
+        .dark #inbox-container>div[onclick] span.text-on-surface-variant {
+            color: #64748b;
+        }
+
+        #modal-history-list button {
+            background: rgba(0, 0, 0, 0.03);
+            border: 1px solid rgba(0, 0, 0, 0.05);
+            color: #475569;
+            outline: none;
+        }
+
+        .dark #modal-history-list button {
+            background: rgba(0, 0, 0, 0.2);
+            border-color: rgba(255, 255, 255, 0.05);
+            color: #cbd5e1;
+        }
+
+        #modal-history-list button:hover {
+            background: rgba(37, 99, 235, 0.05);
+            border-color: rgba(37, 99, 235, 0.2);
+            color: #0f172a;
+        }
+
+        .dark #modal-history-list button:hover {
+            background: rgba(59, 130, 246, 0.1);
+            border-color: rgba(59, 130, 246, 0.3);
+            color: #ffffff;
+        }
+    </style>
+</body>
+
+</html>>
